@@ -106,6 +106,15 @@ async function handle(request, env) {
     const out = new Headers(upstream.headers);
     out.set('access-control-allow-origin', '*');
     out.set('accept-ranges', 'bytes');
+    const cr = upstream.headers.get('content-range');
+    const cl = upstream.headers.get('content-length');
+    if (cr) {
+      const m = cr.match(/bytes (\d+)-(\d+)\//);
+      if (m) out.set('content-length', String(Number(m[2]) - Number(m[1]) + 1));
+    } else if (cl) {
+      out.set('content-length', cl);
+    }
+    out.delete('content-encoding');
     return new Response(upstream.body, { status: upstream.status, headers: out });
   }
 
