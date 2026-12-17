@@ -39,6 +39,18 @@ const CLIENTS = {
       hl, gl,
     }),
   },
+  TVHTML5: {
+    ua: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebkit/538.1 (KHTML, like Gecko) SamsungBrowser/1.1 TV Safari/538.1',
+    context: (hl, gl) => ({ clientName: 'TVHTML5', clientVersion: '7.20240724.13.00', hl, gl }),
+  },
+  MWEB: {
+    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+    context: (hl, gl) => ({ clientName: 'MWEB', clientVersion: '2.20240726.01.00', hl, gl }),
+  },
+  ANDROID: {
+    ua: 'com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip',
+    context: (hl, gl) => ({ clientName: 'ANDROID', clientVersion: '19.29.37', androidSdkVersion: 34, osName: 'Android', osVersion: '14', hl, gl }),
+  },
 };
 
 export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {}) {
@@ -332,8 +344,8 @@ export async function videoInfo(env, id) {
 // 直接URLが取れるクライアントから順に試す
 export async function streams(env, id, preferred) {
   const order = preferred
-    ? [preferred, 'IOS', 'ANDROID_VR', 'WEB'].filter((v, i, a) => a.indexOf(v) === i)
-    : ['IOS', 'ANDROID_VR', 'WEB'];
+    ? [preferred, 'TVHTML5', 'MWEB', 'ANDROID', 'IOS', 'ANDROID_VR', 'WEB'].filter((v, i, a) => a.indexOf(v) === i)
+    : ['TVHTML5', 'MWEB', 'ANDROID', 'IOS', 'ANDROID_VR', 'WEB'];
   const attempts = [];
   for (const client of order) {
     try {
@@ -343,7 +355,15 @@ export async function streams(env, id, preferred) {
       const playable = all.filter((f) => f.url).length;
       attempts.push({ client, playability: info.playability, playable_formats: playable });
       if (playable > 0 || info.streams.hls_manifest_url) {
-        return { video_id: id, client, attempts, ...info.streams, is_live: info.is_live };
+        const combined360 = info.streams.formats.find((f) => f.itag === 18 && f.url) ||
+          info.streams.formats.find((f) => f.height === 360 && f.url) || null;
+        const video360 = info.streams.adaptive_formats
+          .filter((f) => f.url && f.height && f.height <= 360)
+          .sort((a, b) => (b.height - a.height) || ((b.bitrate || 0) - (a.bitrate || 0)))[0] || null;
+        const audio = info.streams.adaptive_formats
+          .filter((f) => f.url && !f.height)
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0] || null;
+        return { video_id: id, client, attempts, combined_360p: combined360, video_360p: video360, audio, ...info.streams, is_live: info.is_live };
       }
     } catch (e) {
       attempts.push({ client, error: String(e.message || e) });
