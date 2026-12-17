@@ -347,6 +347,7 @@ export async function streams(env, id, preferred) {
     ? [preferred, 'TVHTML5', 'MWEB', 'ANDROID', 'IOS', 'ANDROID_VR', 'WEB'].filter((v, i, a) => a.indexOf(v) === i)
     : ['TVHTML5', 'MWEB', 'ANDROID', 'IOS', 'ANDROID_VR', 'WEB'];
   const attempts = [];
+  for (let round = 0; round < 3; round++) {
   for (const client of order) {
     try {
       const data = await innertube('player', { videoId: id }, { client, env });
@@ -368,6 +369,7 @@ export async function streams(env, id, preferred) {
     } catch (e) {
       attempts.push({ client, error: String(e.message || e) });
     }
+  }
   }
   return { video_id: id, client: null, attempts, formats: [], adaptive_formats: [] };
 }
