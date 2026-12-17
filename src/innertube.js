@@ -53,10 +53,39 @@ const CLIENTS = {
   },
 };
 
+
+let sessionCache = null;
+async function getSession() {
+  if (sessionCache && Date.now() - sessionCache.ts < 6 * 3600000) return sessionCache;
+  try {
+    const res = await fetch('https://www.youtube.com/', {
+      headers: {
+        'user-agent': CLIENTS.WEB.ua,
+        'accept-language': 'ja-JP,ja;q=0.9',
+        cookie: 'CONSENT=YES+cb; SOCS=CAI',
+      },
+    });
+    const html = await res.text();
+    const m = html.match(/"visitorData":"([^"]+)"/);
+    const setCookie = res.headers.get('set-cookie') || '';
+    const cookies = setCookie.split(/,(?=[^;]+?=)/).map((c) => c.split(';')[0].trim()).filter(Boolean);
+    sessionCache = { ts: Date.now(), visitorData: m ? m[1] : null, cookie: cookies.join('; ') };
+  } catch {
+    sessionCache = { ts: Date.now(), visitorData: null, cookie: '' };
+  }
+  return sessionCache;
+}
+function invalidateSession() { sessionCache = null; }
+
 export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {}) {
   const c = CLIENTS[client] || CLIENTS.WEB;
+  const clientCtx = c.context(env.YT_LANG || 'ja', env.YT_LOCATION || 'JP');
+  const session = endpoint === 'player' ? await getSession() : null;
+  if (session?.visitorData) clientCtx.visitorData = session.visitorData;
   const payload = {
-    context: { client: c.context(env.YT_LANG || 'ja', env.YT_LOCATION || 'JP') },
+    context: { client: clientCtx },
+    racyCheckOk: true,
+    contentCheckOk: true,
     ...body,
   };
   if (env.PO_TOKEN && endpoint === 'player') {
@@ -69,6 +98,8 @@ export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {
       'user-agent': c.ua,
       origin: 'https://www.youtube.com',
       referer: 'https://www.youtube.com/',
+      ...(session?.visitorData ? { 'x-goog-visitor-id': session.visitorData } : {}),
+      ...(session?.cookie ? { cookie: session.cookie } : {}),
     },
     body: JSON.stringify(payload),
   });
@@ -363,6 +394,7 @@ export async function streams(env, id, preferred) {
       const all = [...info.streams.formats, ...info.streams.adaptive_formats];
       const playable = all.filter((f) => f.url).length;
       attempts.push({ client, playability: info.playability, playable_formats: playable });
+      if (info.playability === 'LOGIN_REQUIRED') invalidateSession();
       if (playable > 0 || info.streams.hls_manifest_url) {
         const combined360 = info.streams.formats.find((f) => f.itag === 18 && f.url) ||
           info.streams.formats.find((f) => f.height === 360 && f.has_audio && f.url) || null;
