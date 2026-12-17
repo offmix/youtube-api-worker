@@ -1,0 +1,12 @@
+name = "youtube-api-worker"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+YT_LANG = "ja"
+YT_LOCATION = "JP"
+
+# 任意: 公開URLを他人に使われたくない場合はSecretで設定する
+#   npx wrangler secret put API_KEY
+# PO_TOKEN が必要になった場合も同様にSecretへ (コードに書かない)
+#   npx wrangler secret put PO_TOKEN
