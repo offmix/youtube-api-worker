@@ -44,6 +44,7 @@ const ROUTES = [
   'GET /api/video/:id',
   'GET /api/video/:id/comments?sort=top|new&continuation=トークン',
   'GET /api/video/:id/streams?client=IOS|ANDROID_VR|WEB',
+  'GET /api/stream/:id?type=video|audio (360p proxy)',
   'GET /api/channel/:id',
   'GET /api/channel/:id/videos',
   'GET /api/playlist/:id',
@@ -90,6 +91,24 @@ async function handle(request, env) {
     return json(await videoInfo(env, id), 200, 300);
   }
 
+  if (seg[0] === 'api' && seg[1] === 'stream' && seg[2]) {
+    const id = videoIdFrom(seg[2]);
+    const data = await streams(env, id, null);
+    const type = url.searchParams.get('type') || 'video';
+    const target = type === 'audio'
+      ? (data.audio?.url || null)
+      : (data.combined_360p?.url || data.video_360p?.url || null);
+    if (!target) return json({ error: 'stream not found', attempts: data.attempts }, 404);
+    const headers = {};
+    const range = request.headers.get('range');
+    if (range) headers.range = range;
+    const upstream = await fetch(target, { headers });
+    const out = new Headers(upstream.headers);
+    out.set('access-control-allow-origin', '*');
+    out.set('accept-ranges', 'bytes');
+    return new Response(upstream.body, { status: upstream.status, headers: out });
+  }
+
   if (seg[0] === 'api' && seg[1] === 'channel' && seg[2]) {
     return json(await channel(env, seg[2], seg[3] === 'videos' ? 'videos' : null), 200, 300);
   }
@@ -106,12 +125,12 @@ export default {
     try {
       const cache = caches.default;
       const cacheKey = new Request(request.url, { method: 'GET' });
-      if (request.method === 'GET' && !env.API_KEY) {
+      if (request.method === 'GET' && !env.API_KEY && !request.url.includes('/api/stream/')) {
         const hit = await cache.match(cacheKey);
         if (hit) return hit;
       }
       const res = await handle(request, env);
-      if (request.method === 'GET' && res.ok && !env.API_KEY) {
+      if (request.method === 'GET' && res.ok && !env.API_KEY && !request.url.includes('/api/stream/')) {
         ctx.waitUntil(cache.put(cacheKey, res.clone()));
       }
       return res;
