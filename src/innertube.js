@@ -1,0 +1,447 @@
+// 完全オリジナルのInnerTubeクライアント。
+// ライブラリには一切依存せず、YouTubeの内部API (youtubei/v1) を
+// fetchで直接叩いて、renderer JSONを自前でパースする。
+
+const API_BASE = 'https://www.youtube.com/youtubei/v1';
+
+const CLIENTS = {
+  WEB: {
+    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    context: (hl, gl) => ({
+      clientName: 'WEB',
+      clientVersion: '2.20261201.00.00',
+      hl, gl,
+    }),
+  },
+  // iOSクライアントは復号不要の直接ストリームURLを返すことが多い
+  IOS: {
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    context: (hl, gl) => ({
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl, gl,
+    }),
+  },
+  ANDROID_VR: {
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; Quest 3) gzip',
+    context: (hl, gl) => ({
+      clientName: 'ANDROID_VR',
+      clientVersion: '1.65.10',
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      androidSdkVersion: 32,
+      osName: 'Android',
+      osVersion: '12L',
+      hl, gl,
+    }),
+  },
+};
+
+export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {}) {
+  const c = CLIENTS[client] || CLIENTS.WEB;
+  const payload = {
+    context: { client: c.context(env.YT_LANG || 'ja', env.YT_LOCATION || 'JP') },
+    ...body,
+  };
+  if (env.PO_TOKEN && endpoint === 'player') {
+    payload.serviceIntegrityDimensions = { poToken: env.PO_TOKEN };
+  }
+  const res = await fetch(`${API_BASE}/${endpoint}?prettyPrint=false`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'user-agent': c.ua,
+      origin: 'https://www.youtube.com',
+      referer: 'https://www.youtube.com/',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`InnerTube ${endpoint} HTTP ${res.status}`);
+  return res.json();
+}
+
+// ---------- 小物パーサ ----------
+
+export function textOf(v) {
+  if (v == null) return null;
+  if (typeof v === 'string') return v;
+  if (typeof v.simpleText === 'string') return v.simpleText;
+  if (typeof v.content === 'string') return v.content;
+  if (Array.isArray(v.runs)) return v.runs.map((r) => r.text || '').join('') || null;
+  return null;
+}
+
+function fixUrl(u) {
+  if (!u) return null;
+  return u.startsWith('//') ? 'https:' + u : u;
+}
+
+export function thumbsOf(v) {
+  const list = v?.thumbnails || v?.image?.sources || v?.sources || (Array.isArray(v) ? v : []);
+  return list
+    .filter((t) => t?.url)
+    .map((t) => ({ url: fixUrl(t.url), width: t.width || null, height: t.height || null }));
+}
+
+// オブジェクトツリーから指定キーの値を全部集める
+export function findAll(node, key, out = []) {
+  if (Array.isArray(node)) {
+    for (const x of node) findAll(x, key, out);
+  } else if (node && typeof node === 'object') {
+    for (const [k, v] of Object.entries(node)) {
+      if (k === key) out.push(v);
+      else findAll(v, key, out);
+    }
+  }
+  return out;
+}
+
+function firstBrowseId(node) {
+  return findAll(node, 'browseEndpoint')[0]?.browseId || null;
+}
+
+function durationToSeconds(s) {
+  if (!s || !/^[\d:]+$/.test(s)) return null;
+  return s.split(':').reduce((a, p) => a * 60 + Number(p), 0);
+}
+
+// ---------- アイテム (動画/チャンネル/プレイリスト) ----------
+
+function parseVideoRenderer(r) {
+  const owner = r.ownerText || r.longBylineText || r.shortBylineText;
+  const overlays = r.thumbnailOverlays || [];
+  const isLive = overlays.some(
+    (o) => o.thumbnailOverlayTimeStatusRenderer?.style === 'LIVE',
+  ) || (r.badges || []).some((b) => /LIVE|ライブ/.test(b.metadataBadgeRenderer?.label || ''));
+  const duration = textOf(r.lengthText);
+  return {
+    type: 'video',
+    id: r.videoId,
+    title: textOf(r.title),
+    description: textOf(r.descriptionSnippet) ||
+      textOf(r.detailedMetadataSnippets?.[0]?.snippetText) || null,
+    thumbnails: thumbsOf(r.thumbnail),
+    author: owner ? { id: firstBrowseId(owner), name: textOf(owner) } : null,
+    duration,
+    duration_seconds: durationToSeconds(duration),
+    view_count: textOf(r.viewCountText) || textOf(r.shortViewCountText),
+    published: textOf(r.publishedTimeText),
+    is_live: isLive,
+  };
+}
+
+function parseChannelRenderer(r) {
+  return {
+    type: 'channel',
+    id: r.channelId,
+    title: textOf(r.title),
+    description: textOf(r.descriptionSnippet),
+    thumbnails: thumbsOf(r.thumbnail),
+    // 新形式では subscriberCountText に @ハンドル、videoCountText に登録者数が入る
+    handle: [textOf(r.subscriberCountText), textOf(r.videoCountText)]
+      .find((t) => t?.startsWith('@')) || null,
+    subscriber_count: [textOf(r.subscriberCountText), textOf(r.videoCountText)]
+      .find((t) => /登録者|subscribers/.test(t || '')) || null,
+    video_count: [textOf(r.subscriberCountText), textOf(r.videoCountText)]
+      .find((t) => /本の動画|videos/.test(t || '')) || null,
+  };
+}
+
+function parsePlaylistRenderer(r) {
+  return {
+    type: 'playlist',
+    id: r.playlistId,
+    title: textOf(r.title),
+    thumbnails: thumbsOf(r.thumbnails?.[0] || r.thumbnail),
+    author: r.longBylineText
+      ? { id: firstBrowseId(r.longBylineText), name: textOf(r.longBylineText) }
+      : null,
+    video_count: textOf(r.videoCountText) || r.videoCount || null,
+  };
+}
+
+// 新形式 lockupViewModel (関連動画・チャンネル動画・プレイリスト項目)
+function parseLockup(r) {
+  const kind = (r.contentType || '').replace('LOCKUP_CONTENT_TYPE_', '').toLowerCase();
+  const meta = r.metadata?.lockupMetadataViewModel || {};
+  const rows = meta.metadata?.contentMetadataViewModel?.metadataRows || [];
+  const parts = rows.flatMap((row) =>
+    (row.metadataParts || [])
+      .map((p) => p.accessibilityLabel || textOf(p.text)).filter(Boolean));
+  const badges = findAll(r.contentImage, 'thumbnailBadgeViewModel')
+    .map((b) => b.text).filter(Boolean);
+  const duration = badges.find((b) => /^[\d:]+$/.test(b)) || null;
+  return {
+    type: kind === 'short' ? 'shorts' : kind || 'video',
+    id: r.contentId,
+    title: textOf(meta.title),
+    thumbnails: thumbsOf(
+      r.contentImage?.thumbnailViewModel
+      || r.contentImage?.collectionThumbnailViewModel?.primaryThumbnail?.thumbnailViewModel,
+    ),
+    author: parts[0]
+      ? { id: firstBrowseId(meta.image), name: parts[0] }
+      : null,
+    duration,
+    duration_seconds: durationToSeconds(duration),
+    view_count: parts.find((p) => /回視聴|views|視聴中|watching/.test(p)) || null,
+    published: parts.find((p) => /前|ago|配信|Streamed/.test(p)) || null,
+    is_live: badges.some((b) => /LIVE|ライブ/.test(b)),
+  };
+}
+
+const ITEM_PARSERS = {
+  videoRenderer: parseVideoRenderer,
+  compactVideoRenderer: parseVideoRenderer,
+  gridVideoRenderer: parseVideoRenderer,
+  playlistVideoRenderer: parseVideoRenderer,
+  channelRenderer: parseChannelRenderer,
+  playlistRenderer: parsePlaylistRenderer,
+  lockupViewModel: parseLockup,
+};
+
+// ツリーを歩いてアイテムを集める。マッチしたノードの中は再帰しない
+// (メニュー等の中の別動画を拾わないため)。idで重複除去。
+export function collectItems(node, out = [], seen = new Set()) {
+  if (Array.isArray(node)) {
+    for (const x of node) collectItems(x, out, seen);
+  } else if (node && typeof node === 'object') {
+    for (const [k, v] of Object.entries(node)) {
+      const parse = ITEM_PARSERS[k];
+      if (parse && v && typeof v === 'object') {
+        try {
+          const item = parse(v);
+          if (item?.id && !seen.has(item.type + ':' + item.id)) {
+            seen.add(item.type + ':' + item.id);
+            out.push(item);
+          }
+        } catch { /* 壊れたrendererは飛ばす */ }
+      } else {
+        collectItems(v, out, seen);
+      }
+    }
+  }
+  return out;
+}
+
+// ---------- 検索 ----------
+
+const SEARCH_PARAMS = {
+  video: 'EgIQAQ==',
+  channel: 'EgIQAg==',
+  playlist: 'EgIQAw==',
+  movie: 'EgIQBA==',
+};
+
+export async function search(env, query, type = 'all') {
+  const body = { query };
+  if (SEARCH_PARAMS[type]) body.params = SEARCH_PARAMS[type];
+  const data = await innertube('search', body, { env });
+  return {
+    query,
+    estimated_results: data.estimatedResults ? Number(data.estimatedResults) : null,
+    results: collectItems(data.contents),
+  };
+}
+
+export async function suggestions(env, query) {
+  const hl = env.YT_LANG || 'ja';
+  const url = 'https://suggestqueries-clients6.youtube.com/complete/search'
+    + `?client=youtube&ds=yt&hl=${hl}&q=${encodeURIComponent(query)}`;
+  const text = await (await fetch(url)).text();
+  // window.google.ac.h(["q",[["候補",0,[...]],...]]) 形式
+  const start = text.indexOf('[');
+  const end = text.lastIndexOf(']');
+  const parsed = JSON.parse(text.slice(start, end + 1));
+  return { query, suggestions: (parsed[1] || []).map((s) => s[0]) };
+}
+
+// ---------- 動画情報 / ストリーム ----------
+
+function parseFormat(f) {
+  const mime = f.mimeType || '';
+  const muxed = !f.audioQuality && mime.startsWith('video/') && /mp4a|opus/.test(mime);
+  return {
+    itag: f.itag,
+    mime_type: mime,
+    quality_label: f.qualityLabel || null,
+    width: f.width || null,
+    height: f.height || null,
+    fps: f.fps || null,
+    bitrate: f.bitrate || null,
+    audio_quality: f.audioQuality || null,
+    content_length: f.contentLength ? Number(f.contentLength) : null,
+    has_video: mime.startsWith('video/'),
+    has_audio: mime.startsWith('audio/') || muxed,
+    // signatureCipher形式は復号が要るためURLなし (null)
+    url: f.url || null,
+  };
+}
+
+export function parsePlayer(data) {
+  const d = data.videoDetails || {};
+  const micro = data.microformat?.playerMicroformatRenderer || {};
+  const sd = data.streamingData || {};
+  return {
+    id: d.videoId || null,
+    title: d.title || null,
+    description: d.shortDescription || null,
+    duration_seconds: d.lengthSeconds ? Number(d.lengthSeconds) : null,
+    view_count: d.viewCount ? Number(d.viewCount) : null,
+    is_live: !!d.isLive,
+    is_upcoming: !!d.isUpcoming,
+    publish_date: micro.publishDate || null,
+    upload_date: micro.uploadDate || null,
+    category: micro.category || null,
+    tags: d.keywords || [],
+    thumbnails: thumbsOf(d.thumbnail),
+    channel: { id: d.channelId || null, name: d.author || null },
+    playability: data.playabilityStatus?.status || null,
+    playability_reason: data.playabilityStatus?.reason || null,
+    streams: {
+      hls_manifest_url: sd.hlsManifestUrl || null,
+      dash_manifest_url: sd.dashManifestUrl || null,
+      formats: (sd.formats || []).map(parseFormat),
+      adaptive_formats: (sd.adaptiveFormats || []).map(parseFormat),
+    },
+    captions: (data.captions?.playerCaptionsTracklistRenderer?.captionTracks || [])
+      .map((t) => ({
+        language_code: t.languageCode,
+        name: textOf(t.name),
+        kind: t.kind || null,
+        url: t.baseUrl || null,
+      })),
+  };
+}
+
+export async function videoInfo(env, id) {
+  const [player, next] = await Promise.allSettled([
+    innertube('player', { videoId: id }, { client: 'IOS', env }),
+    innertube('next', { videoId: id }, { env }),
+  ]);
+  if (player.status === 'rejected' && next.status === 'rejected') throw player.reason;
+  const info = player.status === 'fulfilled' ? parsePlayer(player.value) : { id };
+  info.related = next.status === 'fulfilled' ? collectItems(next.value.contents) : [];
+  return info;
+}
+
+// 直接URLが取れるクライアントから順に試す
+export async function streams(env, id, preferred) {
+  const order = preferred
+    ? [preferred, 'IOS', 'ANDROID_VR', 'WEB'].filter((v, i, a) => a.indexOf(v) === i)
+    : ['IOS', 'ANDROID_VR', 'WEB'];
+  const attempts = [];
+  for (const client of order) {
+    try {
+      const data = await innertube('player', { videoId: id }, { client, env });
+      const info = parsePlayer(data);
+      const all = [...info.streams.formats, ...info.streams.adaptive_formats];
+      const playable = all.filter((f) => f.url).length;
+      attempts.push({ client, playability: info.playability, playable_formats: playable });
+      if (playable > 0 || info.streams.hls_manifest_url) {
+        return { video_id: id, client, attempts, ...info.streams, is_live: info.is_live };
+      }
+    } catch (e) {
+      attempts.push({ client, error: String(e.message || e) });
+    }
+  }
+  return { video_id: id, client: null, attempts, formats: [], adaptive_formats: [] };
+}
+
+// ---------- コメント ----------
+
+function commentToken(nextData, sort) {
+  for (const panel of nextData.engagementPanels || []) {
+    const r = panel.engagementPanelSectionListRenderer;
+    if (r?.panelIdentifier !== 'engagement-panel-comments-section') continue;
+    const items = r.header?.engagementPanelTitleHeaderRenderer
+      ?.menu?.sortFilterSubMenuRenderer?.subMenuItems || [];
+    // 0: 人気順 / 1: 新しい順 (言語に依存しない位置で選ぶ)
+    const item = items[sort === 'new' ? 1 : 0] || items[0];
+    return item?.serviceEndpoint?.continuationCommand?.token || null;
+  }
+  return null;
+}
+
+export function parseComments(data) {
+  const entities = new Map();
+  for (const m of data.frameworkUpdates?.entityBatchUpdate?.mutations || []) {
+    const p = m.payload?.commentEntityPayload;
+    if (p?.properties?.commentId) entities.set(p.properties.commentId, p);
+  }
+  const comments = [];
+  for (const thread of findAll(data, 'commentThreadRenderer')) {
+    const vm = thread.commentViewModel?.commentViewModel || {};
+    const e = entities.get(vm.commentId);
+    if (!e) continue;
+    comments.push({
+      id: vm.commentId,
+      text: e.properties?.content?.content || null,
+      author: {
+        id: e.author?.channelId || null,
+        name: e.author?.displayName || null,
+        thumbnails: e.author?.avatarThumbnailUrl
+          ? [{ url: e.author.avatarThumbnailUrl }]
+          : [],
+        is_verified: !!e.author?.isVerified,
+        is_creator: !!e.author?.isCreator,
+      },
+      published: e.properties?.publishedTime || null,
+      like_count: e.toolbar?.likeCountNotliked || null,
+      reply_count: e.toolbar?.replyCount || null,
+      is_pinned: !!vm.pinnedText,
+      is_hearted: !!e.toolbar?.heartActiveTooltip && !!vm.isHearted,
+    });
+  }
+  // 次ページ用トークン (末尾のcontinuationItemRenderer)
+  const tokens = findAll(data, 'continuationCommand')
+    .map((c) => c.token).filter(Boolean);
+  return { comments, next_token: tokens[tokens.length - 1] || null };
+}
+
+export async function comments(env, id, sort = 'top', continuation = null) {
+  let token = continuation;
+  if (!token) {
+    const next = await innertube('next', { videoId: id }, { env });
+    token = commentToken(next, sort);
+    if (!token) return { video_id: id, comments: [], next_token: null };
+  }
+  const data = await innertube('next', { continuation: token }, { env });
+  return { video_id: id, ...parseComments(data) };
+}
+
+// ---------- チャンネル / プレイリスト ----------
+
+export async function channel(env, id, tab = null) {
+  const body = { browseId: id };
+  if (tab === 'videos') body.params = 'EgZ2aWRlb3PyBgQKAjoA'; // 動画タブ
+  const data = await innertube('browse', body, { env });
+  const meta = data.metadata?.channelMetadataRenderer || {};
+  const result = {
+    id: meta.externalId || id,
+    title: meta.title || null,
+    description: meta.description || null,
+    vanity_url: meta.vanityChannelUrl || null,
+    rss_url: meta.rssUrl || null,
+    avatar: thumbsOf(meta.avatar),
+    keywords: (meta.keywords || '').split(/\s+/).filter(Boolean),
+    videos: collectItems(data.contents),
+  };
+  return result;
+}
+
+export async function playlist(env, id) {
+  const browseId = id.startsWith('VL') ? id : 'VL' + id;
+  const data = await innertube('browse', { browseId }, { env });
+  const meta = data.metadata?.playlistMetadataRenderer || {};
+  return {
+    id: id.replace(/^VL/, ''),
+    title: meta.title || null,
+    description: meta.description || null,
+    items: collectItems(data.contents),
+  };
+}
