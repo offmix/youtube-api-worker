@@ -345,7 +345,10 @@ export async function videoInfo(env, id) {
 // Workers上ではIOSだけが成功するケースが多く、ANDROIDは毎回HTTP 400になるため
 // IOSを先頭にしてANDROIDは順番から外す (クライアント定義自体は残す)。
 // LOGIN_REQUIREDはWorkersの出口IP次第で変わるため、失敗したら最大3周まで試す。
+const streamCache = new Map();
 export async function streams(env, id, preferred) {
+  const cached = streamCache.get(id);
+  if (cached && Date.now() - cached.ts < 3600000) return cached.data;
   const base = ['IOS', 'ANDROID_VR', 'TVHTML5', 'MWEB', 'WEB'];
   const order = preferred && CLIENTS[preferred]
     ? [preferred, ...base].filter((v, i, a) => a.indexOf(v) === i)
@@ -372,7 +375,7 @@ export async function streams(env, id, preferred) {
         const result = { video_id: id, client, attempts, combined_360p: combined360, video_360p: video360, audio, ...info.streams, is_live: info.is_live };
         // 360p+音声 (単体でも分離でも) かHLSが揃ったら即返す。
         // 揃ってへん場合は他のクライアントも試して、最後に一番マシなやつを返す。
-        if (combined360 || (video360 && audio) || info.streams.hls_manifest_url) return result;
+        if (combined360 || (video360 && audio) || info.streams.hls_manifest_url) { streamCache.set(id, { ts: Date.now(), data: result }); return result; }
         if (!fallback) fallback = result;
       }
     } catch (e) {
