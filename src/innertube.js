@@ -341,12 +341,17 @@ export async function videoInfo(env, id) {
   return info;
 }
 
-// 直接URLが取れるクライアントから順に試す
+// 直接URLが取れるクライアントから順に試す。
+// Workers上ではIOSだけが成功するケースが多く、ANDROIDは毎回HTTP 400になるため
+// IOSを先頭にしてANDROIDは順番から外す (クライアント定義自体は残す)。
+// LOGIN_REQUIREDはWorkersの出口IP次第で変わるため、失敗したら最大3周まで試す。
 export async function streams(env, id, preferred) {
-  const order = preferred
-    ? [preferred, 'TVHTML5', 'MWEB', 'ANDROID', 'IOS', 'ANDROID_VR', 'WEB'].filter((v, i, a) => a.indexOf(v) === i)
-    : ['TVHTML5', 'MWEB', 'ANDROID', 'IOS', 'ANDROID_VR', 'WEB'];
+  const base = ['IOS', 'ANDROID_VR', 'TVHTML5', 'MWEB', 'WEB'];
+  const order = preferred && CLIENTS[preferred]
+    ? [preferred, ...base].filter((v, i, a) => a.indexOf(v) === i)
+    : base;
   const attempts = [];
+  let fallback = null;
   for (let round = 0; round < 3; round++) {
   for (const client of order) {
     try {
@@ -357,21 +362,32 @@ export async function streams(env, id, preferred) {
       attempts.push({ client, playability: info.playability, playable_formats: playable });
       if (playable > 0 || info.streams.hls_manifest_url) {
         const combined360 = info.streams.formats.find((f) => f.itag === 18 && f.url) ||
-          info.streams.formats.find((f) => f.height === 360 && f.url) || null;
+          info.streams.formats.find((f) => f.height === 360 && f.has_audio && f.url) || null;
         const video360 = info.streams.adaptive_formats
-          .filter((f) => f.url && f.height && f.height <= 360)
+          .filter((f) => f.url && f.has_video && f.height && f.height <= 360)
           .sort((a, b) => (b.height - a.height) || ((b.bitrate || 0) - (a.bitrate || 0)))[0] || null;
         const audio = info.streams.adaptive_formats
-          .filter((f) => f.url && !f.height)
+          .filter((f) => f.url && f.has_audio && !f.has_video)
           .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0] || null;
-        return { video_id: id, client, attempts, combined_360p: combined360, video_360p: video360, audio, ...info.streams, is_live: info.is_live };
+        const result = { video_id: id, client, attempts, combined_360p: combined360, video_360p: video360, audio, ...info.streams, is_live: info.is_live };
+        // 360p+音声 (単体でも分離でも) かHLSが揃ったら即返す。
+        // 揃ってへん場合は他のクライアントも試して、最後に一番マシなやつを返す。
+        if (combined360 || (video360 && audio) || info.streams.hls_manifest_url) return result;
+        if (!fallback) fallback = result;
       }
     } catch (e) {
       attempts.push({ client, error: String(e.message || e) });
     }
   }
+  if (fallback) break;
   }
-  return { video_id: id, client: null, attempts, formats: [], adaptive_formats: [] };
+  if (fallback) return fallback;
+  return {
+    video_id: id, client: null, attempts,
+    combined_360p: null, video_360p: null, audio: null,
+    hls_manifest_url: null, dash_manifest_url: null,
+    formats: [], adaptive_formats: [], is_live: false,
+  };
 }
 
 // ---------- コメント ----------
