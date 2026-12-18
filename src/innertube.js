@@ -425,33 +425,55 @@ export async function streams(env, id, preferred) {
     if (complete(r)) streamCache.set(id, { ts: Date.now(), data: r });
     return r;
   };
-  // IOSとANDROID_VRを並列に試し、揃った方を採用。揃わなければ統合して補完する。
+  // IOSとANDROID_VRを並列に試し、結果は常に統合してから選ぶ。
+  // IOS単独だと音声がwebm/opus (itag251) になりブラウザで再生失敗しやすいため、
+  // ANDROID_VR側のmp4/aac音声 (itag140) を統合後に優先採用する。
+  // 片方が失敗しても、もう片方だけで続行する。
   const primary = preferred && CLIENTS[preferred] && !['IOS', 'ANDROID_VR'].includes(preferred)
     ? [preferred]
     : ['IOS', 'ANDROID_VR'];
-  const results = (await Promise.all(primary.map(tryClient))).filter(Boolean);
-  const good = results.find(complete);
-  if (good) return finish(good);
-  if (results.length > 1) {
-    const formats = [...new Map(results.flatMap((r) => r.formats).map((f) => [f.itag, f])).values()];
-    const adaptive = [...new Map(results.flatMap((r) => r.adaptive_formats).map((f) => [f.itag, f])).values()];
+  const pool = (await Promise.all(primary.map(tryClient))).filter(Boolean);
+  const isMp4Audio = (f) => !!f && (/mp4a|aac/.test(f.mime_type || '') ||
+    (f.mime_type || '').startsWith('audio/mp4'));
+  // itagで重複排除して統合する。同じitagはURLのある方を優先し、
+  // 両方URLありなら先に来た方 (IOS優先) を残す。
+  const mergePool = () => {
+    const dedupe = (lists) => {
+      const byItag = new Map();
+      for (const f of lists.flat()) {
+        const prev = byItag.get(f.itag);
+        if (!prev || (!prev.url && f.url)) byItag.set(f.itag, f);
+      }
+      return [...byItag.values()];
+    };
+    const formats = dedupe(pool.map((r) => r.formats));
+    const adaptive = dedupe(pool.map((r) => r.adaptive_formats));
     const { combined360, video360, audio } = pickStreams(formats, adaptive);
-    const merged = {
-      ...results[0], client: results.map((r) => r.client).join('+'),
+    return {
+      ...pool[0], client: pool.map((r) => r.client).join('+'), attempts,
       combined_360p: combined360, video_360p: video360, audio,
       formats, adaptive_formats: adaptive,
+      hls_manifest_url: pool.find((r) => r.hls_manifest_url)?.hls_manifest_url || null,
+      dash_manifest_url: pool.find((r) => r.dash_manifest_url)?.dash_manifest_url || null,
+      is_live: pool.some((r) => r.is_live),
     };
-    if (complete(merged)) return finish(merged);
-    fallback = merged;
-  } else if (results.length === 1) {
-    fallback = results[0];
+  };
+  // HLS、またはmp4/aac音声まで揃ったら確定 (音声取得はaudio単体を使うため、
+  // combinedがあってもwebm音声だけでは確定しない)。
+  // webm音声しかない場合はフォールバックでmp4音声を探してから決める。
+  const settled = (r) => complete(r) && (r.hls_manifest_url || isMp4Audio(r.audio));
+  if (pool.length) {
+    fallback = mergePool();
+    if (settled(fallback)) return finish(fallback);
   }
-  // フォールバックは順次1周だけ (サブリクエスト上限対策)
+  // フォールバックは順次1周だけ (サブリクエスト上限対策)。結果も統合に加える。
   for (const client of ['TVHTML5', 'MWEB', 'WEB']) {
     if (primary.includes(client)) continue;
     const r = await tryClient(client);
-    if (complete(r)) return finish(r);
-    if (r && !fallback) fallback = r;
+    if (!r) continue;
+    pool.push(r);
+    fallback = mergePool();
+    if (settled(fallback)) return finish(fallback);
   }
   if (fallback) return fallback;
   return {
