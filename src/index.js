@@ -67,7 +67,7 @@ svg{display:block}
 .icon-btn:active{background:#3d3d3d}
 
 /* ===== top bar ===== */
-#topbar{position:fixed;top:0;left:0;right:0;z-index:60;display:flex;align-items:center;justify-content:space-between;height:56px;padding:0 16px;background:#0f0f0f}
+#topbar{position:fixed;top:0;left:0;right:0;z-index:60;display:flex;align-items:center;height:56px;padding:0 16px;background:#0f0f0f}
 .tb-start{display:flex;align-items:center;flex:none}
 .logo{display:flex;align-items:center;gap:5px;padding:18px 14px 18px 16px;cursor:pointer;user-select:none}
 .logo .badge{width:32px;height:22px;border-radius:6px;background:#ff0033;display:grid;place-items:center}
@@ -75,7 +75,8 @@ svg{display:block}
 .logo .word{font-size:19px;font-weight:700;letter-spacing:-1.2px;line-height:1;white-space:nowrap}
 .logo .word .thin{font-weight:500;letter-spacing:-.6px}
 .logo sup{font-size:10px;color:#aaa;margin:-8px 0 0 2px;letter-spacing:0}
-.tb-center{flex:0 1 732px;display:flex;align-items:center;min-width:0;margin:0 24px}
+.tb-center{flex:1;display:flex;align-items:center;justify-content:center;min-width:0;margin:0 24px}
+.tb-center .searchwrap{max-width:640px}
 .searchwrap{position:relative;flex:1;min-width:0}
 .searchbox{display:flex;align-items:center}
 .searchfield{flex:1;display:flex;align-items:center;height:40px;margin-left:32px;padding:0 4px 0 16px;background:#121212;border:1px solid #303030;border-right:0;border-radius:40px 0 0 40px}
