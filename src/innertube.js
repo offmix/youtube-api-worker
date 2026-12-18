@@ -380,17 +380,27 @@ export async function videoInfo(env, id) {
 // IOSを先頭にしてANDROIDは順番から外す (クライアント定義自体は残す)。
 // LOGIN_REQUIREDはWorkersの出口IP次第で変わるため、失敗したら最大3周まで試す。
 const streamCache = new Map();
+function pickStreams(formats, adaptive) {
+  const combined360 = formats.find((f) => f.itag === 18 && f.url) ||
+    formats.find((f) => f.height === 360 && f.has_audio && f.url) || null;
+  const video360 = adaptive
+    .filter((f) => f.url && f.has_video && f.height && f.height <= 360)
+    .sort((a, b) => (b.height - a.height) || ((b.bitrate || 0) - (a.bitrate || 0)))[0] || null;
+  const audios = adaptive.filter((f) => f.url && f.has_audio && !f.has_video);
+  const audio = audios
+    .sort((a, b) => {
+      const am = /mp4a|aac/.test(a.mime_type || '') || (a.mime_type || '').startsWith('audio/mp4') ? 1 : 0;
+      const bm = /mp4a|aac/.test(b.mime_type || '') || (b.mime_type || '').startsWith('audio/mp4') ? 1 : 0;
+      return (bm - am) || ((b.bitrate || 0) - (a.bitrate || 0));
+    })[0] || null;
+  return { combined360, video360, audio };
+}
 export async function streams(env, id, preferred) {
   const cached = streamCache.get(id);
-  if (cached && Date.now() - cached.ts < 3600000) return cached.data;
-  const base = ['IOS', 'ANDROID_VR', 'TVHTML5', 'MWEB', 'WEB'];
-  const order = preferred && CLIENTS[preferred]
-    ? [preferred, ...base].filter((v, i, a) => a.indexOf(v) === i)
-    : base;
+  if (cached && Date.now() - cached.ts < 7200000) return cached.data;
   const attempts = [];
   let fallback = null;
-  for (let round = 0; round < 3; round++) {
-  for (const client of order) {
+  const tryClient = async (client) => {
     try {
       const data = await innertube('player', { videoId: id }, { client, env });
       const info = parsePlayer(data);
@@ -398,26 +408,50 @@ export async function streams(env, id, preferred) {
       const playable = all.filter((f) => f.url).length;
       attempts.push({ client, playability: info.playability, playable_formats: playable });
       if (info.playability === 'LOGIN_REQUIRED') invalidateSession();
-      if (playable > 0 || info.streams.hls_manifest_url) {
-        const combined360 = info.streams.formats.find((f) => f.itag === 18 && f.url) ||
-          info.streams.formats.find((f) => f.height === 360 && f.has_audio && f.url) || null;
-        const video360 = info.streams.adaptive_formats
-          .filter((f) => f.url && f.has_video && f.height && f.height <= 360)
-          .sort((a, b) => (b.height - a.height) || ((b.bitrate || 0) - (a.bitrate || 0)))[0] || null;
-        const audio = info.streams.adaptive_formats
-          .filter((f) => f.url && f.has_audio && !f.has_video)
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0] || null;
-        const result = { video_id: id, client, attempts, combined_360p: combined360, video_360p: video360, audio, ...info.streams, is_live: info.is_live };
-        // 360p+音声 (単体でも分離でも) かHLSが揃ったら即返す。
-        // 揃ってへん場合は他のクライアントも試して、最後に一番マシなやつを返す。
-        if (combined360 || (video360 && audio) || info.streams.hls_manifest_url) { streamCache.set(id, { ts: Date.now(), data: result }); return result; }
-        if (!fallback) fallback = result;
-      }
+      if (!playable && !info.streams.hls_manifest_url) return null;
+      const { combined360, video360, audio } = pickStreams(info.streams.formats, info.streams.adaptive_formats);
+      return {
+        video_id: id, client, attempts,
+        combined_360p: combined360, video_360p: video360, audio,
+        ...info.streams, is_live: info.is_live,
+      };
     } catch (e) {
       attempts.push({ client, error: String(e.message || e) });
+      return null;
     }
+  };
+  const complete = (r) => r && (r.combined_360p || (r.video_360p && r.audio) || r.hls_manifest_url);
+  const finish = (r) => {
+    if (complete(r)) streamCache.set(id, { ts: Date.now(), data: r });
+    return r;
+  };
+  // IOSとANDROID_VRを並列に試し、揃った方を採用。揃わなければ統合して補完する。
+  const primary = preferred && CLIENTS[preferred] && !['IOS', 'ANDROID_VR'].includes(preferred)
+    ? [preferred]
+    : ['IOS', 'ANDROID_VR'];
+  const results = (await Promise.all(primary.map(tryClient))).filter(Boolean);
+  const good = results.find(complete);
+  if (good) return finish(good);
+  if (results.length > 1) {
+    const formats = [...new Map(results.flatMap((r) => r.formats).map((f) => [f.itag, f])).values()];
+    const adaptive = [...new Map(results.flatMap((r) => r.adaptive_formats).map((f) => [f.itag, f])).values()];
+    const { combined360, video360, audio } = pickStreams(formats, adaptive);
+    const merged = {
+      ...results[0], client: results.map((r) => r.client).join('+'),
+      combined_360p: combined360, video_360p: video360, audio,
+      formats, adaptive_formats: adaptive,
+    };
+    if (complete(merged)) return finish(merged);
+    fallback = merged;
+  } else if (results.length === 1) {
+    fallback = results[0];
   }
-  if (fallback) break;
+  // フォールバックは順次1周だけ (サブリクエスト上限対策)
+  for (const client of ['TVHTML5', 'MWEB', 'WEB']) {
+    if (primary.includes(client)) continue;
+    const r = await tryClient(client);
+    if (complete(r)) return finish(r);
+    if (r && !fallback) fallback = r;
   }
   if (fallback) return fallback;
   return {
