@@ -55,8 +55,11 @@ const CLIENTS = {
 
 
 let sessionCache = null;
+let sessionFetchedAt = 0;
 async function getSession() {
   if (sessionCache && Date.now() - sessionCache.ts < 6 * 3600000) return sessionCache;
+  if (Date.now() - sessionFetchedAt < 600000) return sessionCache || { visitorData: null, cookie: '' };
+  sessionFetchedAt = Date.now();
   try {
     const res = await fetch('https://www.youtube.com/', {
       headers: {
