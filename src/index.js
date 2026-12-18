@@ -759,12 +759,38 @@ function play(id){
    audio.currentTime=video.currentTime;
   }
  };
- video.onerror=function(){
-  toast('再生失敗 (code '+((video.error&&video.error.code)||'?')+')。少し待って押し直すと通ることがあります');
- };
- audio.onerror=function(){
-  toast('音声の取得に失敗しました');
- };
+ var retryCount=0,retrying=false;
+ function scheduleRetry(kind){
+  if(seq!==playSeq||retrying)return;
+  var code=kind==='audio'?((audio.error&&audio.error.code)||'?'):((video.error&&video.error.code)||'?');
+  if(retryCount>=3){
+   setStatus('再生失敗 (code '+code+')。少し待って押し直すと通ることがあります',true);
+   toast('再生失敗 (code '+code+')。少し待って押し直すと通ることがあります');
+   return;
+  }
+  retrying=true;
+  retryCount++;
+  var delay=[1000,2000,4000][retryCount-1];
+  var pos=video.currentTime||0;
+  setStatus('再試行中… ('+retryCount+'/3)');
+  toast('再試行中… ('+retryCount+'/3)');
+  setTimeout(function(){
+   retrying=false;
+   if(seq!==playSeq)return;
+   video.src='/api/stream/'+encodeURIComponent(id)+'?type=video&retry='+retryCount;
+   audio.src='/api/stream/'+encodeURIComponent(id)+'?type=audio&retry='+retryCount;
+   video.load();
+   audio.load();
+   if(pos>0){
+    video.onloadedmetadata=function(){try{video.currentTime=pos;audio.currentTime=pos}catch(e){}};
+   }
+   video.play().catch(function(){});
+   audio.play().catch(function(){});
+  },delay);
+ }
+ video.onerror=function(){scheduleRetry('video')};
+ audio.onerror=function(){scheduleRetry('audio')};
+ video.onplaying=function(){setStatus('')};
  window.scrollTo({top:0,behavior:'smooth'});
  enrichWatch(id,seq);
  loadComments(id,seq);
