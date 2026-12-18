@@ -43,6 +43,20 @@ const CLIENTS = {
     ua: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebkit/538.1 (KHTML, like Gecko) SamsungBrowser/1.1 TV Safari/538.1',
     context: (hl, gl) => ({ clientName: 'TVHTML5', clientVersion: '7.20240724.13.00', hl, gl }),
   },
+  // 埋め込みプレイヤー。年齢制限動画や他クライアントが壁に当たった時の
+  // フォールバック用 (Yossy方式)。thirdParty.embedUrl が要る。
+  TVHTML5_SIMPLY_EMBEDDED_PLAYER: {
+    ua: 'Mozilla/5.0 (PlayStation; PlayStation 4/12.02) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15',
+    clientNameId: '85',
+    embed: true,
+    context: (hl, gl) => ({
+      clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+      clientVersion: '2.0',
+      clientScreen: 'EMBED',
+      platform: 'TV',
+      hl, gl,
+    }),
+  },
   MWEB: {
     ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
     context: (hl, gl) => ({ clientName: 'MWEB', clientVersion: '2.20240726.01.00', hl, gl }),
@@ -54,15 +68,24 @@ const CLIENTS = {
 };
 
 
-let sessionCache = null;
-let sessionFetchedAt = 0;
-let sessionInFlight = null;
-async function getSession() {
-  if (sessionCache && Date.now() - sessionCache.ts < 6 * 3600000) return sessionCache;
-  if (sessionInFlight) return sessionInFlight;
-  if (Date.now() - sessionFetchedAt < 600000) return sessionCache || { visitorData: null, cookie: '' };
-  sessionFetchedAt = Date.now();
-  sessionInFlight = (async () => {
+// セッションプール (Yossy方式を自前実装):
+// visitorData+Cookieをペアで最大4個持ち、ラウンドロビンで使い回す。
+// 期限はスロットごとにずらして一斉失効を避ける。
+// LOGIN_REQUIRED/ボット壁に当たったセッションだけを個別に無効化し、
+// 他のセッションは生かしたまま次のスロットで再試行できるようにする。
+const SESSION_POOL_SIZE = 4;
+const SESSION_TTL = 6 * 3600000;
+const sessionPool = Array.from({ length: SESSION_POOL_SIZE }, (_, i) => ({
+  index: i,
+  session: null,      // { visitorData, cookie, ts, expiresAt }
+  fetchedAt: 0,
+  inFlight: null,
+  // スロットごとに45分ずつ期限をずらす
+  ttl: SESSION_TTL - i * 45 * 60000,
+}));
+let sessionCursor = 0;
+
+async function fetchSession(slot) {
   try {
     const res = await fetch('https://www.youtube.com/', {
       headers: {
@@ -75,17 +98,50 @@ async function getSession() {
     const m = html.match(/"visitorData":"([^"]+)"/);
     const setCookie = res.headers.get('set-cookie') || '';
     const cookies = setCookie.split(/,(?=[^;]+?=)/).map((c) => c.split(';')[0].trim()).filter(Boolean);
-    sessionCache = { ts: Date.now(), visitorData: m ? m[1] : null, cookie: cookies.join('; ') };
+    const now = Date.now();
+    slot.session = {
+      ts: now,
+      // visitorDataが取れなければ短命にして、別スロットへ回す
+      expiresAt: now + (m ? slot.ttl : 60000),
+      visitorData: m ? m[1] : null,
+      cookie: cookies.join('; '),
+      slot: slot.index,
+    };
   } catch {
-    sessionCache = { ts: Date.now(), visitorData: null, cookie: '' };
+    const now = Date.now();
+    slot.session = { ts: now, expiresAt: now + 60000, visitorData: null, cookie: '', slot: slot.index };
   }
-  return sessionCache;
-  })();
-  try { return await sessionInFlight; } finally { sessionInFlight = null; }
+  return slot.session;
 }
-function invalidateSession() { sessionCache = null; }
-// LOGIN_REQUIRED後の再試行用: 10分ガードも外してvisitorData+Cookieを取り直す
-function refreshSession() { sessionCache = null; sessionFetchedAt = 0; }
+
+async function getSession() {
+  const slot = sessionPool[sessionCursor++ % SESSION_POOL_SIZE];
+  if (slot.session && Date.now() < slot.session.expiresAt) return slot.session;
+  if (slot.inFlight) return slot.inFlight;
+  // 同じスロットのホームページ取得は30秒に1回まで (無駄打ち防止)。
+  // 無効化されたスロットは fetchedAt がリセットされるので即再取得できる。
+  if (Date.now() - slot.fetchedAt < 30000) {
+    return slot.session || { visitorData: null, cookie: '', slot: slot.index };
+  }
+  slot.fetchedAt = Date.now();
+  slot.inFlight = fetchSession(slot);
+  try { return await slot.inFlight; } finally { slot.inFlight = null; }
+}
+
+// 指定セッションのスロットだけ無効化する (他スロットは残す)
+function invalidateSession(session) {
+  if (!session || session.slot == null) return;
+  const slot = sessionPool[session.slot];
+  if (slot && slot.session === session) {
+    slot.session = null;
+    slot.fetchedAt = 0; // 次回このスロットに回ったら即取り直す
+  }
+}
+// 再試行ラウンド用: 無効化済みスロットの取得ガードを外す。
+// 生きているセッションは消さない (プール全体を捨てない)。
+function refreshSession() {
+  for (const slot of sessionPool) if (!slot.session) slot.fetchedAt = 0;
+}
 
 export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {}) {
   const c = CLIENTS[client] || CLIENTS.WEB;
@@ -93,7 +149,10 @@ export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {
   const session = endpoint === 'player' ? await getSession() : null;
   if (session?.visitorData) clientCtx.visitorData = session.visitorData;
   const payload = {
-    context: { client: clientCtx },
+    context: {
+      client: clientCtx,
+      ...(c.embed ? { thirdParty: { embedUrl: 'https://www.youtube.com/' } } : {}),
+    },
     racyCheckOk: true,
     contentCheckOk: true,
     ...body,
@@ -108,13 +167,24 @@ export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {
       'user-agent': c.ua,
       origin: 'https://www.youtube.com',
       referer: 'https://www.youtube.com/',
+      ...(c.clientNameId ? { 'x-youtube-client-name': c.clientNameId } : {}),
+      ...(c.clientNameId ? { 'x-youtube-client-version': clientCtx.clientVersion } : {}),
       ...(session?.visitorData ? { 'x-goog-visitor-id': session.visitorData } : {}),
       ...(session?.cookie ? { cookie: session.cookie } : {}),
     },
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(`InnerTube ${endpoint} HTTP ${res.status}`);
-  return res.json();
+  const data = await res.json();
+  // ボット壁 (LOGIN_REQUIRED / "Sign in to confirm...") に当たったら
+  // そのリクエストで使ったセッションだけを無効化する
+  if (endpoint === 'player' && session) {
+    const st = data.playabilityStatus;
+    if (st?.status === 'LOGIN_REQUIRED' || /sign in to confirm/i.test(st?.reason || '')) {
+      invalidateSession(session);
+    }
+  }
+  return data;
 }
 
 // ---------- 小物パーサ ----------
@@ -387,7 +457,7 @@ export async function videoInfo(env, id) {
 // IOSを先頭にしてANDROIDは順番から外す (クライアント定義自体は残す)。
 // LOGIN_REQUIREDはWorkersの出口IP次第で変わるため、失敗したら最大3周まで試す。
 const streamCache = new Map();
-const STREAM_CACHE_TTL = 3600000; // 1時間 (googlevideo URLの期限より短く)
+const STREAM_CACHE_TTL = 7200000; // 2時間 (URLのexpireが近い結果は streamUrlsFresh で弾く)
 function edgeCache() {
   try { return typeof caches !== 'undefined' ? caches.default : null; } catch { return null; }
 }
@@ -421,9 +491,27 @@ async function writeEdgeStreamCache(id, data) {
   try {
     await cache.put(streamCacheKey(id), new Response(
       JSON.stringify({ ...data, _cached_at: Date.now() }),
-      { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=3600' } },
+      { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=7200' } },
     ));
   } catch { /* キャッシュ失敗は無視 */ }
+}
+// ネガティブキャッシュ+クールダウン:
+// 1回目の失敗はキャッシュしない (すぐ再試行すれば通ることがあるため)。
+// 同じ動画で短時間に2回続けて失敗したら60秒だけ失敗結果を返し、
+// 壁に当たっている間の無駄打ちを止める。成功したら記録は消える。
+const NEGATIVE_TTL = 60000;
+const negativeCache = new Map(); // id -> { ts, data, failures }
+function negativeHit(id) {
+  const n = negativeCache.get(id);
+  if (!n) return null;
+  if (Date.now() - n.ts > NEGATIVE_TTL) return null;
+  return n.data;
+}
+function recordStreamFailure(id, data) {
+  const prev = negativeCache.get(id);
+  const failures = prev && Date.now() - prev.ts < 300000 ? prev.failures + 1 : 1;
+  negativeCache.set(id, { ts: Date.now(), data, failures });
+  return failures;
 }
 function pickStreams(formats, adaptive) {
   const combined360 = formats.find((f) => f.itag === 18 && f.url) ||
@@ -450,6 +538,10 @@ export async function streams(env, id, preferred) {
     streamCache.set(id, { ts: edge._cached_at || Date.now(), data: edge });
     return edge;
   }
+  const negative = negativeHit(id);
+  if (negative && negativeCache.get(id).failures >= 2) {
+    return { ...negative, negative_cached: true };
+  }
   const attempts = [];
   let fallback = null;
   const tryClient = async (client) => {
@@ -459,7 +551,6 @@ export async function streams(env, id, preferred) {
       const all = [...info.streams.formats, ...info.streams.adaptive_formats];
       const playable = all.filter((f) => f.url).length;
       attempts.push({ client, playability: info.playability, playable_formats: playable });
-      if (info.playability === 'LOGIN_REQUIRED') invalidateSession();
       if (!playable && !info.streams.hls_manifest_url) return null;
       const { combined360, video360, audio } = pickStreams(info.streams.formats, info.streams.adaptive_formats);
       return {
@@ -476,6 +567,7 @@ export async function streams(env, id, preferred) {
   const finish = async (r) => {
     // 成功 (complete) のみキャッシュする。失敗・不完全は残さない
     if (complete(r)) {
+      negativeCache.delete(id);
       streamCache.set(id, { ts: Date.now(), data: r });
       await writeEdgeStreamCache(id, r);
     }
@@ -520,7 +612,7 @@ export async function streams(env, id, preferred) {
   const settled = (r) => complete(r) && (r.hls_manifest_url || isMp4Audio(r.audio));
   // LOGIN_REQUIREDは出口IP/セッション次第で変わるため、セッションを
   // 作り直して最大3周まで並列2クライアントを再試行する
-  // (サブリクエスト: 2x3周 + セッション取得3回 + フォールバック3回 = 最大12回)
+  // (サブリクエスト: 2x3周 + セッション取得最大6回 + フォールバック5回 = 最大17回)
   for (let round = 0; round < 3; round++) {
     const before = attempts.length;
     const results = (await Promise.all(primary.map(tryClient))).filter(Boolean);
@@ -533,10 +625,10 @@ export async function streams(env, id, preferred) {
       .some((a) => a.playability === 'LOGIN_REQUIRED');
     if (!loginRequired || round === 2) break;
     refreshSession();
-    await new Promise((r) => setTimeout(r, 300 * (round + 1)));
+    await new Promise((r) => setTimeout(r, 500 * (round + 1)));
   }
   // フォールバックは順次1周だけ (サブリクエスト上限対策)。結果も統合に加える。
-  for (const client of ['TVHTML5', 'MWEB', 'WEB']) {
+  for (const client of ['ANDROID', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', 'TVHTML5', 'MWEB', 'WEB']) {
     if (primary.includes(client)) continue;
     const r = await tryClient(client);
     if (!r) continue;
@@ -544,13 +636,18 @@ export async function streams(env, id, preferred) {
     fallback = mergePool();
     if (settled(fallback)) return finish(fallback);
   }
-  if (fallback) return fallback;
-  return {
+  if (fallback) {
+    if (!complete(fallback)) recordStreamFailure(id, fallback);
+    return fallback;
+  }
+  const failure = {
     video_id: id, client: null, attempts,
     combined_360p: null, video_360p: null, audio: null,
     hls_manifest_url: null, dash_manifest_url: null,
     formats: [], adaptive_formats: [], is_live: false,
   };
+  recordStreamFailure(id, failure);
+  return failure;
 }
 
 // ---------- コメント ----------
