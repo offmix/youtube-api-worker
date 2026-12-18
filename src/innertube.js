@@ -56,10 +56,13 @@ const CLIENTS = {
 
 let sessionCache = null;
 let sessionFetchedAt = 0;
+let sessionInFlight = null;
 async function getSession() {
   if (sessionCache && Date.now() - sessionCache.ts < 6 * 3600000) return sessionCache;
+  if (sessionInFlight) return sessionInFlight;
   if (Date.now() - sessionFetchedAt < 600000) return sessionCache || { visitorData: null, cookie: '' };
   sessionFetchedAt = Date.now();
+  sessionInFlight = (async () => {
   try {
     const res = await fetch('https://www.youtube.com/', {
       headers: {
@@ -77,8 +80,12 @@ async function getSession() {
     sessionCache = { ts: Date.now(), visitorData: null, cookie: '' };
   }
   return sessionCache;
+  })();
+  try { return await sessionInFlight; } finally { sessionInFlight = null; }
 }
 function invalidateSession() { sessionCache = null; }
+// LOGIN_REQUIRED後の再試行用: 10分ガードも外してvisitorData+Cookieを取り直す
+function refreshSession() { sessionCache = null; sessionFetchedAt = 0; }
 
 export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {}) {
   const c = CLIENTS[client] || CLIENTS.WEB;
@@ -380,6 +387,44 @@ export async function videoInfo(env, id) {
 // IOSを先頭にしてANDROIDは順番から外す (クライアント定義自体は残す)。
 // LOGIN_REQUIREDはWorkersの出口IP次第で変わるため、失敗したら最大3周まで試す。
 const streamCache = new Map();
+const STREAM_CACHE_TTL = 3600000; // 1時間 (googlevideo URLの期限より短く)
+function edgeCache() {
+  try { return typeof caches !== 'undefined' ? caches.default : null; } catch { return null; }
+}
+function streamCacheKey(id) {
+  return new Request('https://streams-cache.internal/v1/' + encodeURIComponent(id));
+}
+// URLのexpire (epoch秒) が近い結果は使わない
+function streamUrlsFresh(r) {
+  const urls = [r.audio?.url, r.video_360p?.url, r.combined_360p?.url].filter(Boolean);
+  if (!urls.length) return !!r.hls_manifest_url;
+  return urls.every((u) => {
+    const m = u.match(/[?&]expire=(\d+)/);
+    return !m || Number(m[1]) * 1000 > Date.now() + 600000;
+  });
+}
+async function readEdgeStreamCache(id) {
+  const cache = edgeCache();
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(streamCacheKey(id));
+    if (!hit) return null;
+    const data = await hit.json();
+    if (!data || Date.now() - (data._cached_at || 0) > STREAM_CACHE_TTL) return null;
+    if (!streamUrlsFresh(data)) return null;
+    return data;
+  } catch { return null; }
+}
+async function writeEdgeStreamCache(id, data) {
+  const cache = edgeCache();
+  if (!cache) return;
+  try {
+    await cache.put(streamCacheKey(id), new Response(
+      JSON.stringify({ ...data, _cached_at: Date.now() }),
+      { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=3600' } },
+    ));
+  } catch { /* キャッシュ失敗は無視 */ }
+}
 function pickStreams(formats, adaptive) {
   const combined360 = formats.find((f) => f.itag === 18 && f.url) ||
     formats.find((f) => f.height === 360 && f.has_audio && f.url) || null;
@@ -397,7 +442,14 @@ function pickStreams(formats, adaptive) {
 }
 export async function streams(env, id, preferred) {
   const cached = streamCache.get(id);
-  if (cached && Date.now() - cached.ts < 7200000) return cached.data;
+  if (cached && Date.now() - cached.ts < STREAM_CACHE_TTL && streamUrlsFresh(cached.data)) {
+    return cached.data;
+  }
+  const edge = await readEdgeStreamCache(id);
+  if (edge) {
+    streamCache.set(id, { ts: edge._cached_at || Date.now(), data: edge });
+    return edge;
+  }
   const attempts = [];
   let fallback = null;
   const tryClient = async (client) => {
@@ -421,8 +473,12 @@ export async function streams(env, id, preferred) {
     }
   };
   const complete = (r) => r && (r.combined_360p || (r.video_360p && r.audio) || r.hls_manifest_url);
-  const finish = (r) => {
-    if (complete(r)) streamCache.set(id, { ts: Date.now(), data: r });
+  const finish = async (r) => {
+    // 成功 (complete) のみキャッシュする。失敗・不完全は残さない
+    if (complete(r)) {
+      streamCache.set(id, { ts: Date.now(), data: r });
+      await writeEdgeStreamCache(id, r);
+    }
     return r;
   };
   // IOSとANDROID_VRを並列に試し、結果は常に統合してから選ぶ。
@@ -432,7 +488,7 @@ export async function streams(env, id, preferred) {
   const primary = preferred && CLIENTS[preferred] && !['IOS', 'ANDROID_VR'].includes(preferred)
     ? [preferred]
     : ['IOS', 'ANDROID_VR'];
-  const pool = (await Promise.all(primary.map(tryClient))).filter(Boolean);
+  const pool = [];
   const isMp4Audio = (f) => !!f && (/mp4a|aac/.test(f.mime_type || '') ||
     (f.mime_type || '').startsWith('audio/mp4'));
   // itagで重複排除して統合する。同じitagはURLのある方を優先し、
@@ -462,9 +518,22 @@ export async function streams(env, id, preferred) {
   // combinedがあってもwebm音声だけでは確定しない)。
   // webm音声しかない場合はフォールバックでmp4音声を探してから決める。
   const settled = (r) => complete(r) && (r.hls_manifest_url || isMp4Audio(r.audio));
-  if (pool.length) {
-    fallback = mergePool();
-    if (settled(fallback)) return finish(fallback);
+  // LOGIN_REQUIREDは出口IP/セッション次第で変わるため、セッションを
+  // 作り直して最大3周まで並列2クライアントを再試行する
+  // (サブリクエスト: 2x3周 + セッション取得3回 + フォールバック3回 = 最大12回)
+  for (let round = 0; round < 3; round++) {
+    const before = attempts.length;
+    const results = (await Promise.all(primary.map(tryClient))).filter(Boolean);
+    pool.push(...results);
+    if (pool.length) {
+      fallback = mergePool();
+      if (settled(fallback)) return finish(fallback);
+    }
+    const loginRequired = attempts.slice(before)
+      .some((a) => a.playability === 'LOGIN_REQUIRED');
+    if (!loginRequired || round === 2) break;
+    refreshSession();
+    await new Promise((r) => setTimeout(r, 300 * (round + 1)));
   }
   // フォールバックは順次1周だけ (サブリクエスト上限対策)。結果も統合に加える。
   for (const client of ['TVHTML5', 'MWEB', 'WEB']) {
