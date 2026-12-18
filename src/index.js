@@ -70,8 +70,8 @@ svg{display:block}
 #topbar{position:fixed;top:0;left:0;right:0;z-index:60;display:flex;align-items:center;height:56px;padding:0 16px;background:#0f0f0f}
 .tb-start{display:flex;align-items:center;flex:none}
 .logo{display:flex;align-items:center;gap:5px;padding:18px 14px 18px 16px;cursor:pointer;user-select:none}
-.logo .badge{width:32px;height:22px;border-radius:6px;background:#ff0033;display:grid;place-items:center}
-.logo .badge svg{width:14px;height:14px;fill:#fff;margin-left:2px}
+.logo .logo-badge{width:32px;height:22px;border-radius:6px;background:#ff0033;display:grid;place-items:center}
+.logo .logo-badge svg{width:14px;height:14px;fill:#fff;margin-left:2px}
 .logo .word{font-size:19px;font-weight:700;letter-spacing:-1.2px;line-height:1;white-space:nowrap}
 .logo .word .thin{font-weight:500;letter-spacing:-.6px}
 .logo sup{font-size:10px;color:#aaa;margin:-8px 0 0 2px;letter-spacing:0}
@@ -225,7 +225,7 @@ body.mini .mini-hide,body.watching .mini-hide{display:none}
  <div class="tb-start">
   <button class="icon-btn" id="menuBtn" title="メニュー" aria-label="メニュー"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg></button>
   <div class="logo" id="logo" title="YT Workers ホーム">
-   <span class="badge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3" fill="currentColor" stroke="none"/></svg></span>
+   <span class="logo-badge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3" fill="currentColor" stroke="none"/></svg></span>
    <span class="word">YT <span class="thin">Workers</span></span><sup>JP</sup>
   </div>
  </div>
