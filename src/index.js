@@ -759,38 +759,47 @@ function play(id){
    audio.currentTime=video.currentTime;
   }
  };
- var retryCount=0,retrying=false;
+ var retryState={video:{count:0,busy:false,started:false},audio:{count:0,busy:false,started:false}};
+ function markStarted(kind){
+  var st=retryState[kind];
+  if(!st.started){st.started=true;st.count=0;setStatus('')}
+ }
+ video.onplaying=function(){markStarted('video')};
+ audio.onplaying=function(){markStarted('audio')};
  function scheduleRetry(kind){
-  if(seq!==playSeq||retrying)return;
-  var code=kind==='audio'?((audio.error&&audio.error.code)||'?'):((video.error&&video.error.code)||'?');
-  if(retryCount>=8){
+  if(seq!==playSeq)return;
+  var el=kind==='audio'?audio:video;
+  var other=kind==='audio'?video:audio;
+  var st=retryState[kind];
+  if(st.busy)return;
+  // 再生が始まっていてデータもあるのに出たエラーは、まず様子見。
+  // 再生中の要素を巻き込んでリロードしない (一度行けたのに消える対策)。
+  if(st.started&&el.readyState>=3&&el.currentTime>0&&!el.paused)return;
+  var code=(el.error&&el.error.code)||'?';
+  if(st.count>=8){
    setStatus('再生失敗 (code '+code+')。少し待って押し直すと通ることがあります',true);
    toast('再生失敗 (code '+code+')。少し待って押し直すと通ることがあります');
    return;
   }
-  retrying=true;
-  retryCount++;
-  var delay=[500,800,1200,1800,2500,3500,4500,6000][retryCount-1]||6000;
-  var pos=video.currentTime||0;
-  setStatus('再試行中… ('+retryCount+'/8)');
-  toast('再試行中… ('+retryCount+'/8)');
+  st.busy=true;
+  st.count++;
+  var delay=[500,800,1200,1800,2500,3500,4500,6000][st.count-1]||6000;
+  var pos=(kind==='video'?video.currentTime:other.currentTime)||0;
+  setStatus('再試行中… ('+st.count+'/8)');
   setTimeout(function(){
-   retrying=false;
+   st.busy=false;
    if(seq!==playSeq)return;
-   video.src='/api/stream/'+encodeURIComponent(id)+'?type=video&retry='+retryCount;
-   audio.src='/api/stream/'+encodeURIComponent(id)+'?type=audio&retry='+retryCount;
-   video.load();
-   audio.load();
+   // 失敗した要素だけ差し替える。再生できている相方は触らない。
+   el.src='/api/stream/'+encodeURIComponent(id)+'?type='+kind+'&retry='+st.count;
+   el.load();
    if(pos>0){
-    video.onloadedmetadata=function(){try{video.currentTime=pos;audio.currentTime=pos}catch(e){}};
+    el.onloadedmetadata=function(){try{el.currentTime=pos}catch(e){}};
    }
-   video.play().catch(function(){});
-   audio.play().catch(function(){});
+   el.play().catch(function(){});
   },delay);
  }
  video.onerror=function(){scheduleRetry('video')};
  audio.onerror=function(){scheduleRetry('audio')};
- video.onplaying=function(){setStatus('')};
  window.scrollTo({top:0,behavior:'smooth'});
  enrichWatch(id,seq);
  loadComments(id,seq);
@@ -1028,15 +1037,9 @@ async function handle(request, env) {
 
   if (seg[0] === 'api' && seg[1] === 'stream' && seg[2]) {
     const id = videoIdFrom(seg[2]);
-    const data = await streams(env, id, null);
     const type = url.searchParams.get('type') || 'video';
-    const target = type === 'audio'
-      ? (data.audio?.url || null)
-      : (data.video_360p?.url || data.combined_360p?.url || null);
-    if (!target) return json({ error: 'stream not found', attempts: data.attempts }, 404);
-    const headers = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' };
-    // googlevideo (特にANDROID_VR発行URL) はopen-ended Rangeや無Rangeを403にするため
-    // 常に上限付きRangeに変換する (最大8MiBずつ)
+    // googlevideo (特にANDROID_VR発行URL) はopen-ended Rangeや無Rangeを403に
+    // することがあるため、常に上限付きRangeに変換する (最大8MiBずつ)
     let range = request.headers.get('range');
     const rm = range && range.match(/bytes=(\d+)-(\d*)/);
     if (rm) {
@@ -1046,14 +1049,49 @@ async function handle(request, env) {
     } else {
       range = 'bytes=0-8388607';
     }
-    headers.range = range;
-    let upstream = await fetch(target, { headers, signal: AbortSignal.timeout(20000) });
-    if (upstream.status === 403 || upstream.status === 404) {
-      // URLのIP束縛不一致等。キャッシュを捨てて取り直して1回だけ再試行
-      const fresh = await streams(env, id, null, true);
-      const t2 = type === 'audio' ? fresh.audio?.url
-        : (fresh.video_360p?.url || fresh.combined_360p?.url || null);
-      if (t2 && t2 !== target) upstream = await fetch(t2, { headers, signal: AbortSignal.timeout(20000) });
+    const UA_BY_CLIENT = {
+      VISIONOS: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+      ANDROID_VR: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; Quest 3) gzip',
+      IOS: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+      IOS_PRODUCER: 'com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    };
+    const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    const candidatesOf = (data) => {
+      const list = type === 'audio'
+        ? (data.audio_candidates?.length ? data.audio_candidates : [data.audio])
+        : (data.video_candidates?.length ? data.video_candidates : [data.video_360p, data.combined_360p]);
+      const seen = new Set();
+      return list.filter((f) => f?.url && !seen.has(f.url) && seen.add(f.url)).slice(0, 4);
+    };
+    // 403の主因はURLのIP束縛とWorkers出口IPの不一致 (抽選)。
+    // キャッシュ済みURL→候補URL→新規取得 (quick) を繰り返し、抽選を引き直す。
+    // min-wlyt-plusの複数経路並列の考え方を、候補URLの逐次フォールバックで実装。
+    let upstream = null;
+    let lastAttempts = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const data = attempt === 0
+        ? await streams(env, id, null)
+        : await streams(env, id, null, true, true);
+      lastAttempts = data.attempts;
+      const candidates = candidatesOf(data);
+      if (!candidates.length) continue;
+      for (const cand of candidates) {
+        const headers = { 'user-agent': UA_BY_CLIENT[cand.client] || DEFAULT_UA, range };
+        try {
+          upstream = await fetch(cand.url, { headers, signal: AbortSignal.timeout(20000) });
+        } catch {
+          upstream = null;
+          continue;
+        }
+        if (upstream.status === 200 || upstream.status === 206) break;
+        // 403/404等は次候補へ。ボディは捨てる
+        try { await upstream.body?.cancel(); } catch {}
+        upstream = null;
+      }
+      if (upstream) break;
+    }
+    if (!upstream) {
+      return json({ error: 'stream not found', attempts: lastAttempts }, 404);
     }
     const out = new Headers(upstream.headers);
     out.set('access-control-allow-origin', '*');

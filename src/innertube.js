@@ -516,30 +516,17 @@ async function writeEdgeStreamCache(id, data) {
     ));
   } catch { /* キャッシュ失敗は無視 */ }
 }
-// ネガティブキャッシュ+クールダウン:
-// 1回目の失敗はキャッシュしない (すぐ再試行すれば通ることがあるため)。
-// 同じ動画で短時間に2回続けて失敗したら60秒だけ失敗結果を返し、
-// 壁に当たっている間の無駄打ちを止める。成功したら記録は消える。
-const NEGATIVE_TTL = 60000;
-const negativeCache = new Map(); // id -> { ts, data, failures }
-function negativeHit(id) {
-  const n = negativeCache.get(id);
-  if (!n) return null;
-  if (Date.now() - n.ts > NEGATIVE_TTL) return null;
-  return n.data;
-}
-function recordStreamFailure(id, data) {
-  const prev = negativeCache.get(id);
-  const failures = prev && Date.now() - prev.ts < 300000 ? prev.failures + 1 : 1;
-  negativeCache.set(id, { ts: Date.now(), data, failures });
-  return failures;
-}
 function pickStreams(formats, adaptive) {
   const combined360 = formats.find((f) => f.itag === 18 && f.url) ||
     formats.find((f) => f.height === 360 && f.has_audio && f.url) || null;
   const video360 = adaptive
     .filter((f) => f.url && f.has_video && f.height && f.height <= 360)
-    .sort((a, b) => (b.height - a.height) || ((b.bitrate || 0) - (a.bitrate || 0)))[0] || null;
+    .sort((a, b) => {
+      // avc1/mp4を最優先 (vp9/webmはブラウザ・プロキシ相性で落ちやすい)
+      const am = /avc1/.test(a.mime_type || '') ? 1 : 0;
+      const bm = /avc1/.test(b.mime_type || '') ? 1 : 0;
+      return (bm - am) || (b.height - a.height) || ((b.bitrate || 0) - (a.bitrate || 0));
+    })[0] || null;
   const audios = adaptive.filter((f) => f.url && f.has_audio && !f.has_video);
   const audio = audios
     .sort((a, b) => {
@@ -551,11 +538,10 @@ function pickStreams(formats, adaptive) {
 }
 export function invalidateStreamCache(id) {
   streamCache.delete(id);
-  negativeCache.delete(id);
   const cache = edgeCache();
   if (cache) cache.delete(streamCacheKey(id)).catch(() => {});
 }
-export async function streams(env, id, preferred, force = false) {
+export async function streams(env, id, preferred, force = false, quick = false) {
   if (force) invalidateStreamCache(id);
   const cached = streamCache.get(id);
   if (cached && Date.now() - cached.ts < STREAM_CACHE_TTL && streamUrlsFresh(cached.data)) {
@@ -566,10 +552,8 @@ export async function streams(env, id, preferred, force = false) {
     streamCache.set(id, { ts: edge._cached_at || Date.now(), data: edge });
     return edge;
   }
-  const negative = negativeHit(id);
-  if (negative && negativeCache.get(id).failures >= 2) {
-    return { ...negative, negative_cached: true };
-  }
+  // ネガティブキャッシュは廃止: 出口IP抽選はリクエストごとに変わるため、
+  // 失敗を60秒固定するとブラウザ側リトライの「別の出口に当たるチャンス」を潰す
   const attempts = [];
   let fallback = null;
   const tryClient = async (client) => {
@@ -580,11 +564,14 @@ export async function streams(env, id, preferred, force = false) {
       const playable = all.filter((f) => f.url).length;
       attempts.push({ client, playability: info.playability, playable_formats: playable });
       if (!playable && !info.streams.hls_manifest_url) return null;
-      const { combined360, video360, audio } = pickStreams(info.streams.formats, info.streams.adaptive_formats);
+      // 発行クライアントを各フォーマットに刻む (プロキシでUAを合わせる/候補を残すため)
+      const formats = info.streams.formats.map((f) => ({ ...f, client }));
+      const adaptive = info.streams.adaptive_formats.map((f) => ({ ...f, client }));
+      const { combined360, video360, audio } = pickStreams(formats, adaptive);
       return {
         video_id: id, client, attempts,
         combined_360p: combined360, video_360p: video360, audio,
-        ...info.streams, is_live: info.is_live,
+        ...info.streams, formats, adaptive_formats: adaptive, is_live: info.is_live,
       };
     } catch (e) {
       attempts.push({ client, error: String(e.message || e) });
@@ -595,8 +582,7 @@ export async function streams(env, id, preferred, force = false) {
   const finish = async (r) => {
     // 成功 (complete) のみキャッシュする。失敗・不完全は残さない
     if (complete(r)) {
-      negativeCache.delete(id);
-      streamCache.set(id, { ts: Date.now(), data: r });
+          streamCache.set(id, { ts: Date.now(), data: r });
       await writeEdgeStreamCache(id, r);
     }
     return r;
@@ -615,19 +601,31 @@ export async function streams(env, id, preferred, force = false) {
   // 両方URLありなら先に来た方 (IOS優先) を残す。
   const mergePool = () => {
     const dedupe = (lists) => {
-      const byItag = new Map();
+      // 同じitagでも発行クライアントが違えばURLのIP束縛が違う別候補として残す
+      const byKey = new Map();
       for (const f of lists.flat()) {
-        const prev = byItag.get(f.itag);
-        if (!prev || (!prev.url && f.url)) byItag.set(f.itag, f);
+        const key = f.itag + ':' + (f.client || '');
+        const prev = byKey.get(key);
+        if (!prev || (!prev.url && f.url)) byKey.set(key, f);
       }
-      return [...byItag.values()];
+      return [...byKey.values()];
     };
     const formats = dedupe(pool.map((r) => r.formats));
     const adaptive = dedupe(pool.map((r) => r.adaptive_formats));
     const { combined360, video360, audio } = pickStreams(formats, adaptive);
+    // プロキシ用候補: 選出順に並べた代替URL一覧 (403時に次候補へ進める)
+    const videoCandidates = adaptive
+      .filter((f) => f.url && f.has_video && f.height && f.height <= 360)
+      .sort((a, b) => ((/avc1/.test(b.mime_type || '') ? 1 : 0) - (/avc1/.test(a.mime_type || '') ? 1 : 0))
+        || (b.height - a.height) || ((b.bitrate || 0) - (a.bitrate || 0)));
+    const audioCandidates = adaptive
+      .filter((f) => f.url && f.has_audio && !f.has_video)
+      .sort((a, b) => ((/mp4a|aac/.test(b.mime_type || '') ? 1 : 0) - (/mp4a|aac/.test(a.mime_type || '') ? 1 : 0))
+        || ((b.bitrate || 0) - (a.bitrate || 0)));
     return {
       ...pool[0], client: pool.map((r) => r.client).join('+'), attempts,
       combined_360p: combined360, video_360p: video360, audio,
+      video_candidates: videoCandidates, audio_candidates: audioCandidates,
       formats, adaptive_formats: adaptive,
       hls_manifest_url: pool.find((r) => r.hls_manifest_url)?.hls_manifest_url || null,
       dash_manifest_url: pool.find((r) => r.dash_manifest_url)?.dash_manifest_url || null,
@@ -641,7 +639,7 @@ export async function streams(env, id, preferred, force = false) {
   // LOGIN_REQUIREDは出口IP/セッション次第で変わるため、セッションを
   // 作り直して最大3周まで並列2クライアントを再試行する
   // (サブリクエスト: 2x3周 + セッション取得最大6回 + フォールバック5回 = 最大17回)
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < (quick ? 1 : 3); round++) {
     const before = attempts.length;
     const results = (await Promise.all(primary.map(tryClient))).filter(Boolean);
     pool.push(...results);
@@ -656,7 +654,7 @@ export async function streams(env, id, preferred, force = false) {
     await new Promise((r) => setTimeout(r, 500 * (round + 1)));
   }
   // フォールバックは順次1周だけ (サブリクエスト上限対策)。結果も統合に加える。
-  for (const client of ['IOS', 'IOS_PRODUCER', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', 'TVHTML5', 'MWEB', 'WEB']) {
+  for (const client of quick ? [] : ['IOS', 'IOS_PRODUCER', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', 'TVHTML5', 'MWEB', 'WEB']) {
     if (primary.includes(client)) continue;
     const r = await tryClient(client);
     if (!r) continue;
@@ -665,7 +663,6 @@ export async function streams(env, id, preferred, force = false) {
     if (settled(fallback)) return finish(fallback);
   }
   if (fallback) {
-    if (!complete(fallback)) recordStreamFailure(id, fallback);
     return fallback;
   }
   const failure = {
@@ -674,7 +671,6 @@ export async function streams(env, id, preferred, force = false) {
     hls_manifest_url: null, dash_manifest_url: null,
     formats: [], adaptive_formats: [], is_live: false,
   };
-  recordStreamFailure(id, failure);
   return failure;
 }
 
