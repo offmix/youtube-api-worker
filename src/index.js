@@ -50,6 +50,42 @@ const ROUTES = [
   'GET /api/playlist/:id',
 ];
 
+
+const WATCH_HTML = `<!DOCTYPE html>
+<html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YT Workers</title>
+<style>body{margin:0;background:#0f0f0f;color:#fff;font-family:Arial,"Noto Sans JP",sans-serif}header{padding:20px}input{width:min(640px,80vw);padding:12px;background:#222;border:1px solid #444;color:#fff}button{padding:12px 20px;background:#f03;color:#fff;border:0;cursor:pointer}#status{padding:0 20px;color:#aaa}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px;padding:20px}.card{background:#1a1a1a;padding:10px;cursor:pointer}.card img{width:100%;aspect-ratio:16/9;object-fit:cover}video{width:100%;max-height:70vh;background:#000}</style></head>
+<body><header><h1>YT Workers</h1><input id="q" placeholder="検索ワード or YouTube URL"><button id="go">検索</button></header>
+<div id="status">待機中</div><div id="player"></div><div class="grid" id="results"></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function getJson(path){const r=await fetch(path);if(!r.ok)throw new Error(r.status);return r.json()}
+async function search(q){
+ $('status').textContent='検索中…';
+ try{
+  const data=await getJson('/api/search?q='+encodeURIComponent(q)+'&type=video');
+  const list=(data.results||[]).filter(v=>v.id);
+  $('status').textContent=list.length+'件';
+  $('results').innerHTML=list.map(v=>'<div class="card" data-id="'+v.id+'"><img src="'+esc(v.thumbnails?.[0]?.url||'')+'"><h3>'+esc(v.title)+'</h3><p>'+esc(v.channel?.name||v.author||'')+'</p></div>').join('');
+  document.querySelectorAll('.card').forEach(c=>c.onclick=()=>play(c.dataset.id));
+ }catch(e){$('status').textContent='検索失敗: '+e.message}
+}
+function play(id){
+ $('player').innerHTML='<video id="v" controls autoplay playsinline src="/api/stream/'+id+'?type=video"></video><audio id="a" autoplay src="/api/stream/'+id+'?type=audio"></audio>';
+ const v=$('v'),a=$('a');
+ v.onplay=()=>a.play();v.onpause=()=>a.pause();v.onseeked=()=>a.currentTime=v.currentTime;
+ v.onerror=()=>{$('status').textContent='再生失敗 (code '+(v.error?.code||'?')+')'};
+ $('status').textContent='再生中';
+}
+$('go').onclick=()=>{
+ const q=$('q').value.trim();
+ const m=q.match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/);
+ if(m)play(m[1]);else search(q||'人気');
+};
+search('人気');
+</script></body></html>`;
+
 async function handle(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -58,6 +94,7 @@ async function handle(request, env) {
   if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
   if (request.method !== 'GET') return json({ error: 'GET only' }, 405);
   if (path === '/') return json({ name: 'youtube-api-worker', routes: ROUTES });
+  if (path === '/watch') return new Response(WATCH_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
 
   if (env.API_KEY) {
     const given = request.headers.get('x-api-key') || url.searchParams.get('key');
