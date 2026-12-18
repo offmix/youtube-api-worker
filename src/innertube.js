@@ -39,6 +39,26 @@ const CLIENTS = {
       hl, gl,
     }),
   },
+  // Yossy主経路。visitorData必須、直接URL+HLS、POトークン不要
+  VISIONOS: {
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+    clientNameId: '101',
+    context: (hl, gl) => ({
+      clientName: 'VISIONOS', clientVersion: '1.02', clientScreen: 'WATCH',
+      deviceMake: 'Apple', deviceModel: 'RealityDevice17,1',
+      osName: 'visionOS', osVersion: '26.5.23O471', hl, gl,
+    }),
+  },
+  // Yossy最終予備。H.264+AACのみ
+  IOS_PRODUCER: {
+    ua: 'com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    clientNameId: '92',
+    context: (hl, gl) => ({
+      clientName: 'IOS_PRODUCER', clientVersion: '0.147.945',
+      deviceMake: 'Apple', deviceModel: 'iPhone16,2',
+      osName: 'iPhone', osVersion: '18.3.2.22D82', hl, gl,
+    }),
+  },
   TVHTML5: {
     ua: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebkit/538.1 (KHTML, like Gecko) SamsungBrowser/1.1 TV Safari/538.1',
     context: (hl, gl) => ({ clientName: 'TVHTML5', clientVersion: '7.20240724.13.00', hl, gl }),
@@ -173,6 +193,7 @@ export async function innertube(endpoint, body, { client = 'WEB', env = {} } = {
       ...(session?.cookie ? { cookie: session.cookie } : {}),
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error(`InnerTube ${endpoint} HTTP ${res.status}`);
   const data = await res.json();
@@ -528,7 +549,14 @@ function pickStreams(formats, adaptive) {
     })[0] || null;
   return { combined360, video360, audio };
 }
-export async function streams(env, id, preferred) {
+export function invalidateStreamCache(id) {
+  streamCache.delete(id);
+  negativeCache.delete(id);
+  const cache = edgeCache();
+  if (cache) cache.delete(streamCacheKey(id)).catch(() => {});
+}
+export async function streams(env, id, preferred, force = false) {
+  if (force) invalidateStreamCache(id);
   const cached = streamCache.get(id);
   if (cached && Date.now() - cached.ts < STREAM_CACHE_TTL && streamUrlsFresh(cached.data)) {
     return cached.data;
@@ -577,9 +605,9 @@ export async function streams(env, id, preferred) {
   // IOS単独だと音声がwebm/opus (itag251) になりブラウザで再生失敗しやすいため、
   // ANDROID_VR側のmp4/aac音声 (itag140) を統合後に優先採用する。
   // 片方が失敗しても、もう片方だけで続行する。
-  const primary = preferred && CLIENTS[preferred] && !['IOS', 'ANDROID_VR'].includes(preferred)
+  const primary = preferred && CLIENTS[preferred] && !['VISIONOS', 'ANDROID_VR'].includes(preferred)
     ? [preferred]
-    : ['IOS', 'ANDROID_VR'];
+    : ['VISIONOS', 'ANDROID_VR'];
   const pool = [];
   const isMp4Audio = (f) => !!f && (/mp4a|aac/.test(f.mime_type || '') ||
     (f.mime_type || '').startsWith('audio/mp4'));
@@ -628,7 +656,7 @@ export async function streams(env, id, preferred) {
     await new Promise((r) => setTimeout(r, 500 * (round + 1)));
   }
   // フォールバックは順次1周だけ (サブリクエスト上限対策)。結果も統合に加える。
-  for (const client of ['ANDROID', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', 'TVHTML5', 'MWEB', 'WEB']) {
+  for (const client of ['IOS', 'IOS_PRODUCER', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', 'TVHTML5', 'MWEB', 'WEB']) {
     if (primary.includes(client)) continue;
     const r = await tryClient(client);
     if (!r) continue;

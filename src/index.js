@@ -1,5 +1,5 @@
 import {
-  search, suggestions, videoInfo, streams, comments, channel, playlist,
+  search, suggestions, videoInfo, streams, invalidateStreamCache, comments, channel, playlist,
 } from './innertube.js';
 
 // 自作YouTube API (Cloudflare Workers / 完全オリジナル実装・依存ライブラリなし)
@@ -763,17 +763,17 @@ function play(id){
  function scheduleRetry(kind){
   if(seq!==playSeq||retrying)return;
   var code=kind==='audio'?((audio.error&&audio.error.code)||'?'):((video.error&&video.error.code)||'?');
-  if(retryCount>=3){
+  if(retryCount>=8){
    setStatus('再生失敗 (code '+code+')。少し待って押し直すと通ることがあります',true);
    toast('再生失敗 (code '+code+')。少し待って押し直すと通ることがあります');
    return;
   }
   retrying=true;
   retryCount++;
-  var delay=[1000,2000,4000][retryCount-1];
+  var delay=[500,800,1200,1800,2500,3500,4500,6000][retryCount-1]||6000;
   var pos=video.currentTime||0;
-  setStatus('再試行中… ('+retryCount+'/3)');
-  toast('再試行中… ('+retryCount+'/3)');
+  setStatus('再試行中… ('+retryCount+'/8)');
+  toast('再試行中… ('+retryCount+'/8)');
   setTimeout(function(){
    retrying=false;
    if(seq!==playSeq)return;
@@ -1018,7 +1018,10 @@ async function handle(request, env) {
       );
     }
     if (seg[3] === 'streams') {
-      return json(await streams(env, id, url.searchParams.get('client')), 200, 60);
+      const data = await streams(env, id, url.searchParams.get('client'));
+      const ok = data.audio && (data.video_360p || data.combined_360p || data.hls_manifest_url);
+      // 失敗を60秒キャッシュするとcolo単位で失敗が固定されるため成功時のみ
+      return json(data, 200, ok ? 60 : 0);
     }
     return json(await videoInfo(env, id), 200, 300);
   }
@@ -1029,12 +1032,29 @@ async function handle(request, env) {
     const type = url.searchParams.get('type') || 'video';
     const target = type === 'audio'
       ? (data.audio?.url || null)
-      : (data.combined_360p?.url || data.video_360p?.url || null);
+      : (data.video_360p?.url || data.combined_360p?.url || null);
     if (!target) return json({ error: 'stream not found', attempts: data.attempts }, 404);
-    const headers = {};
-    const range = request.headers.get('range');
-    if (range) headers.range = range;
-    const upstream = await fetch(target, { headers });
+    const headers = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' };
+    // googlevideo (特にANDROID_VR発行URL) はopen-ended Rangeや無Rangeを403にするため
+    // 常に上限付きRangeに変換する (最大8MiBずつ)
+    let range = request.headers.get('range');
+    const rm = range && range.match(/bytes=(\d+)-(\d*)/);
+    if (rm) {
+      const start = Number(rm[1]);
+      const end = rm[2] ? Number(rm[2]) : start + 8388607;
+      range = 'bytes=' + start + '-' + Math.min(end, start + 8388607);
+    } else {
+      range = 'bytes=0-8388607';
+    }
+    headers.range = range;
+    let upstream = await fetch(target, { headers, signal: AbortSignal.timeout(20000) });
+    if (upstream.status === 403 || upstream.status === 404) {
+      // URLのIP束縛不一致等。キャッシュを捨てて取り直して1回だけ再試行
+      const fresh = await streams(env, id, null, true);
+      const t2 = type === 'audio' ? fresh.audio?.url
+        : (fresh.video_360p?.url || fresh.combined_360p?.url || null);
+      if (t2 && t2 !== target) upstream = await fetch(t2, { headers, signal: AbortSignal.timeout(20000) });
+    }
     const out = new Headers(upstream.headers);
     out.set('access-control-allow-origin', '*');
     out.set('accept-ranges', 'bytes');
@@ -1071,7 +1091,7 @@ export default {
         if (hit) return hit;
       }
       const res = await handle(request, env);
-      if (request.method === 'GET' && res.ok && !env.API_KEY && !request.url.includes('/api/stream/') && !request.url.includes('/watch')) {
+      if (request.method === 'GET' && res.ok && !(res.headers.get('cache-control') || '').includes('no-store') && !env.API_KEY && !request.url.includes('/api/stream/') && !request.url.includes('/watch')) {
         ctx.waitUntil(cache.put(cacheKey, res.clone()));
       }
       return res;
